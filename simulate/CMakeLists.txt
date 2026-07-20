@@ -31,7 +31,6 @@ set(SIM_DEPENDENCIES
     yaml-cpp
     unitree_sdk2
     boost_program_options
-    fmt
 )
 
 add_executable(unitree_mujoco 

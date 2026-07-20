@@ -148,7 +148,6 @@ namespace mujoco
     std::vector<mjtNum> ctrl_;
     std::vector<mjtNum> ctrl_prev_;
 
-    mjvSceneState scnstate_;
     mjOption mjopt_prev_;
     mjvOption opt_prev_;
     mjvCamera cam_prev_;

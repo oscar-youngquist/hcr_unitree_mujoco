@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <vector>
 #include <string>
 #include <thread>
 
@@ -216,14 +217,27 @@ namespace
       return;
     }
 
-    const std::string plugin_dir = getExecutableDir() + sep + MUJOCO_PLUGIN_DIR;
-    mj_loadAllPluginLibraries(
-        plugin_dir.c_str(), +[](const char *filename, int first, int count)
-                            {
-        std::printf("Plugins registered by library '%s':\n", filename);
-        for (int i = first; i < first + count; ++i) {
-          std::printf("    %s\n", mjp_getPluginAtSlot(i)->name);
-        } });
+    const std::vector<std::string> plugin_dirs = {
+        getExecutableDir() + sep + MUJOCO_PLUGIN_DIR,
+        getExecutableDir() + sep + ".." + sep + ".." + sep + ".." + sep +
+            "mujoco" + sep + "build" + sep + "lib"};
+
+    for (const auto& plugin_dir : plugin_dirs)
+    {
+      if (access(plugin_dir.c_str(), R_OK) != 0)
+      {
+        continue;
+      }
+
+      std::printf("Scanning plugin directory: %s\n", plugin_dir.c_str());
+      mj_loadAllPluginLibraries(
+          plugin_dir.c_str(), +[](const char *filename, int first, int count)
+                              {
+          std::printf("Plugins registered by library '%s':\n", filename);
+          for (int i = first; i < first + count; ++i) {
+            std::printf("    %s\n", mjp_getPluginAtSlot(i)->name);
+          } });
+    }
   }
 
   //------------------------------------------- simulation -------------------------------------------

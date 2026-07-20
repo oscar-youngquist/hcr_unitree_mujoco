@@ -318,7 +318,7 @@ namespace
     memset(sim->figcost.linepnt, 0, mjMAXLINE * sizeof(int));
 
     // number of islands that have diagnostics
-    int nisland = mjMIN(d->solver_nisland, mjNISLAND);
+    int nisland = d->nefc ? mjMAX(1, mjMIN(d->nisland, mjNISLAND)) : 0;
 
     // iterate over islands
     for (int k = 0; k < nisland; k++)
@@ -353,7 +353,7 @@ namespace
         sim->figconstraint.linedata[start + 4][2 * i] = i;
 
         // y
-        int nefc = nisland == 1 ? d->nefc : d->island_efcnum[k];
+        int nefc = nisland == 1 ? d->nefc : d->island_nefc[k];
         sim->figconstraint.linedata[start + 0][2 * i + 1] = nefc;
         const mjSolverStat *stat = d->solver + k * mjNSOLVER + i;
         sim->figconstraint.linedata[start + 1][2 * i + 1] = stat->nactive;
@@ -610,7 +610,7 @@ namespace
     char tmp[20];
 
     // number of islands with statistics
-    int nisland = mjMIN(d->solver_nisland, mjNISLAND);
+    int nisland = mjMAX(1, mjMIN(d->nisland, mjNISLAND));
 
     // compute solver error (maximum over islands)
     mjtNum solerr = 0;
@@ -681,7 +681,7 @@ namespace
       }
 
       // add islands if enabled
-      if (mjENABLED(mjENBL_ISLAND))
+      if (!mjDISABLED(mjDSBL_ISLAND) && d->nisland > 0)
       {
         mju::sprintf_arr(tmp, "\n%d", d->nisland);
         mju::strcat_arr(content, tmp);
@@ -704,8 +704,6 @@ namespace
     mju::strcpy_arr(sim->ui0.sect[SECT_WATCH].item[2].multi.name[0], "invalid field");
 
     // prepare symbols needed by xmacro
-    MJDATA_POINTERS_PREAMBLE(m);
-
 // find specified field in mjData arrays, update value
 #define X(TYPE, NAME, NR, NC)                                                            \
   if (!mju::strcmp_arr(#NAME, sim->field) &&                                             \
@@ -731,7 +729,7 @@ namespace
   // make physics section of UI
   void MakePhysicsSection(mj::Simulate *sim)
   {
-    mjOption *opt = sim->is_passive_ ? &sim->scnstate_.model.opt : &sim->m_->opt;
+    mjOption *opt = &sim->m_->opt;
     mjuiDef defPhysics[] = {
         {mjITEM_SECTION, "Physics", mjPRESERVE, nullptr, "AP"},
         {mjITEM_SELECT, "Integrator", 2, &(opt->integrator), "Euler\nRK4\nimplicit\nimplicitfast"},
@@ -748,7 +746,6 @@ namespace
         {mjITEM_EDITNUM, "Noslip Tol", 2, &(opt->noslip_tolerance), "1 0 1"},
         {mjITEM_EDITINT, "CCD Iter", 2, &(opt->ccd_iterations), "1 0 1000"},
         {mjITEM_EDITNUM, "CCD Tol", 2, &(opt->ccd_tolerance), "1 0 1"},
-        {mjITEM_EDITNUM, "API Rate", 2, &(opt->apirate), "1 0 1000"},
         {mjITEM_EDITINT, "SDF Iter", 2, &(opt->sdf_iterations), "1 1 20"},
         {mjITEM_EDITINT, "SDF Init", 2, &(opt->sdf_initpoints), "1 1 100"},
         {mjITEM_SEPARATOR, "Physical Parameters", mjPRESERVE},
@@ -922,8 +919,8 @@ namespace
   // make visualization section of UI
   void MakeVisualizationSection(mj::Simulate *sim, const mjModel *m)
   {
-    mjStatistic *stat = sim->is_passive_ ? &sim->scnstate_.model.stat : &sim->m_->stat;
-    mjVisual *vis = sim->is_passive_ ? &sim->scnstate_.model.vis : &sim->m_->vis;
+    mjStatistic *stat = &sim->m_->stat;
+    mjVisual *vis = &sim->m_->vis;
 
     mjuiDef defVisualization[] = {
         {mjITEM_SECTION, "Visualization", mjPRESERVE, nullptr, "AV"},
@@ -1562,7 +1559,7 @@ namespace
       // physics section
       else if (it && it->sectionid == SECT_PHYSICS && sim->m_)
       {
-        mjOption *opt = sim->is_passive_ ? &sim->scnstate_.model.opt : &sim->m_->opt;
+        mjOption *opt = &sim->m_->opt;
 
         // update disable flags in mjOption
         opt->disableflags = 0;
@@ -1900,8 +1897,8 @@ namespace
       }
       else
       {
-        mjv_moveCameraFromState(
-            &sim->scnstate_, mjMOUSE_ZOOM, 0, -zoom_increment * state->sy, &sim->scn, &sim->cam);
+          mjv_moveCamera(
+            sim->m_, mjMOUSE_ZOOM, 0, -zoom_increment * state->sy, &sim->scn, &sim->cam);
       }
       return;
     }
@@ -1981,8 +1978,8 @@ namespace
         }
         else
         {
-          mjv_movePerturbFromState(
-              &sim->scnstate_, action, state->dx / r.height, -state->dy / r.height,
+          mjv_movePerturb(
+              sim->m_, sim->d_, action, state->dx / r.height, -state->dy / r.height,
               &sim->scn, &sim->pert);
         }
       }
@@ -1996,8 +1993,8 @@ namespace
         }
         else
         {
-          mjv_moveCameraFromState(
-              &sim->scnstate_, action, state->dx / r.height, -state->dy / r.height,
+          mjv_moveCamera(
+              sim->m_, action, state->dx / r.height, -state->dy / r.height,
               &sim->scn, &sim->cam);
         }
       }
@@ -2044,7 +2041,6 @@ namespace mujoco
         near_clip_(near_clip), far_clip_(far_clip)
   {
     mjv_defaultScene(&scn);
-    mjv_defaultSceneState(&scnstate_);
   }
 
   // synchronize model and data
@@ -2129,50 +2125,14 @@ namespace mujoco
 
     if (is_passive_)
     {
-      // synchronize m_->opt with changes made via the UI
-#define X(name)                                                \
-  if (IsDifferent(scnstate_.model.opt.name, mjopt_prev_.name)) \
-  {                                                            \
-    pending_.ui_update_physics = true;                         \
-    Copy(m_->opt.name, scnstate_.model.opt.name);              \
-  }
-
-      X(timestep);
-      X(apirate);
-      X(impratio);
-      X(tolerance);
-      X(noslip_tolerance);
-      X(ccd_tolerance);
-      X(gravity);
-      X(wind);
-      X(magnetic);
-      X(density);
-      X(viscosity);
-      X(o_margin);
-      X(o_solref);
-      X(o_solimp);
-      X(o_friction);
-      X(integrator);
-      X(cone);
-      X(jacobian);
-      X(solver);
-      X(iterations);
-      X(noslip_iterations);
-      X(ccd_iterations);
-      X(disableflags);
-      X(enableflags);
-      X(disableactuator);
-      X(sdf_initpoints);
-      X(sdf_iterations);
-
-#undef X
-
-      // synchronize number of mjWARN_VGEOMFULL warnings
-      if (scnstate_.data.warning[mjWARN_VGEOMFULL].number > warn_vgeomfull_prev_)
+      // Passive mode uses the same model-backed options on this MuJoCo version.
+      if (std::memcmp(&m_->opt, &mjopt_prev_, sizeof(mjOption)))
       {
-        d_->warning[mjWARN_VGEOMFULL].number +=
-            scnstate_.data.warning[mjWARN_VGEOMFULL].number - warn_vgeomfull_prev_;
+        pending_.ui_update_physics = true;
+        mjopt_prev_ = m_->opt;
       }
+
+      warn_vgeomfull_prev_ = d_->warning[mjWARN_VGEOMFULL].number;
     }
 
     if (pending_.save_xml)
@@ -2355,26 +2315,7 @@ namespace mujoco
     }
     else
     {
-      mjv_updateSceneState(m_, d_, &this->opt, &scnstate_);
-
-      // append geoms from user_scn to scnstate_ scratch space
-      if (user_scn)
-      {
-        int ngeom = user_scn->ngeom;
-        int maxgeom = scnstate_.scratch.maxgeom - scnstate_.scratch.ngeom;
-        if (ngeom > maxgeom)
-        {
-          mj_warning(d_, mjWARN_VGEOMFULL, scnstate_.scratch.maxgeom);
-          ngeom = maxgeom;
-        }
-        if (ngeom > 0)
-        {
-          std::memcpy(scnstate_.scratch.geoms + scnstate_.scratch.ngeom,
-                      user_scn->geoms,
-                      sizeof(mjvGeom) * ngeom);
-          scnstate_.scratch.ngeom += ngeom;
-        }
-      }
+      mjv_updateScene(m_, d_, &this->opt, &this->pert, &this->cam, mjCAT_ALL, &this->scn);
 
       // pick up rendering flags changed via user_scn
       if (user_scn)
@@ -2391,8 +2332,8 @@ namespace mujoco
         Copy(user_scn_flags_prev_, user_scn->flags);
       }
 
-      mjopt_prev_ = scnstate_.model.opt;
-      warn_vgeomfull_prev_ = scnstate_.data.warning[mjWARN_VGEOMFULL].number;
+      mjopt_prev_ = m_->opt;
+      warn_vgeomfull_prev_ = d_->warning[mjWARN_VGEOMFULL].number;
     }
 
     // update settings
@@ -2597,7 +2538,6 @@ namespace mujoco
       opt_prev_ = opt;
       cam_prev_ = cam;
       warn_vgeomfull_prev_ = d_->warning[mjWARN_VGEOMFULL].number;
-      mjv_makeSceneState(this->m_, this->d_, &this->scnstate_, kMaxGeom);
     }
 
     this->platform_ui->RefreshMjrContext(this->m_, 50 * (this->font + 1));
@@ -2638,7 +2578,8 @@ namespace mujoco
     }
     else
     {
-      mjv_updateSceneState(this->m_, this->d_, &this->opt, &this->scnstate_);
+      mjv_updateScene(this->m_, this->d_,
+                      &this->opt, &this->pert, &this->cam, mjCAT_ALL, &this->scn);
     }
 
     // set window title to model name
@@ -3161,8 +3102,8 @@ namespace mujoco
         }
         else
         {
-          scnstate_.data.warning[mjWARN_VGEOMFULL].number += mjv_updateSceneFromState(
-              &scnstate_, &this->opt, &this->pert, &this->cam, mjCAT_ALL, &this->scn);
+          mjv_updateScene(this->m_, this->d_,
+                          &this->opt, &this->pert, &this->cam, mjCAT_ALL, &this->scn);
         }
       } // MutexLock (unblocks simulation thread)
 
@@ -3204,7 +3145,6 @@ namespace mujoco
     mjv_freeScene(&this->scn);
     if (is_passive_)
     {
-      mjv_freeSceneState(&scnstate_);
     }
 
     this->exitrequest.store(2);
