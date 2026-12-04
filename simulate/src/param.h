@@ -79,6 +79,7 @@ inline po::variables_map helper(int argc, char** argv)
         ("network,n", po::value<std::string>(&config.interface), "DDS network interface; -n eth0")
         ("robot,r", po::value<std::string>(&config.robot), "Robot type; -r go2")
         ("scene,s", po::value<std::filesystem::path>(&config.robot_scene), "Robot scene file; -s scene_terrain.xml")
+        ("joystick,j", po::value<int>(&config.use_joystick), "Read physical gamepad: 1 on, 0 off (viewer inspection)")
     ;
 
     po::variables_map vm;

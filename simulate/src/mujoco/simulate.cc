@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "simulate.h"
+#include "go2_startup.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -2174,7 +2175,8 @@ namespace mujoco
 
     if (pending_.reset)
     {
-      mj_resetData(m_, d_);
+      resetSimulationPose(m_, d_);
+      ++command_reset_generation;
       mj_forward(m_, d_);
       load_error[0] = '\0';
       update_profiler = true;
@@ -2207,6 +2209,7 @@ namespace mujoco
     if (pending_.load_key)
     {
       mj_resetDataKeyframe(m_, d_, this->key);
+      ++command_reset_generation;
       mj_forward(m_, d_);
       update_profiler = true;
       update_sensor = true;

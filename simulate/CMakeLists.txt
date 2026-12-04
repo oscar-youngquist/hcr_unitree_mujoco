@@ -45,3 +45,7 @@ add_executable(test test/test_unitree_sdk2.cpp)
 target_link_libraries(test unitree_sdk2)
 
 add_executable(jstest src/joystick/jstest.cc src/joystick/joystick.cc)
+
+# Native regression for the visual startup path, without opening DDS/gamepad.
+add_executable(go2_startup_test test/test_go2_startup.cpp)
+target_link_libraries(go2_startup_test mujoco::mujoco unitree_sdk2 pthread)

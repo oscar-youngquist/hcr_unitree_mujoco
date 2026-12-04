@@ -209,6 +209,9 @@ namespace mujoco
 
     // simulation
     int run = 1;
+    // Render-side reset requests are consumed once by the physics owner under
+    // mtx, so packet caches can reset without recreating DDS on every pause.
+    uint64_t command_reset_generation = 0;
 
     // atomics for cross-thread messages
     std::atomic_int exitrequest = 0;

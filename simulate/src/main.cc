@@ -62,6 +62,31 @@ namespace
   // model and data
   mjModel *m = nullptr;
   mjData *d = nullptr;
+  // Created/destroyed and used only by the physics thread, including reloads.
+  std::unique_ptr<UnitreeSDK2BridgeBase> robot_bridge;
+  // Destroy the old subscription/cache before binding the replacement bridge
+  // to m/d. Reinitialization intentionally discards any previously held command.
+  void InitializeRobotBridge() {
+    robot_bridge.reset();
+    int body=mj_name2id(m,mjOBJ_BODY,"base");
+    if(body<0) body=mj_name2id(m,mjOBJ_BODY,"torso_link");
+    if(body<0) body=mj_name2id(m,mjOBJ_BODY,"base_link");
+    // xfrc_applied stores six world wrench values per BODY; this is not a
+    // joint/actuator index. Recognize the Go2 base name as well as other robots.
+    param::config.band_attached_link=6*std::max(body,0);
+    if(m->nu>NUM_MOTOR_IDL_GO) robot_bridge=std::make_unique<G1Bridge>(m,d);
+    else robot_bridge=std::make_unique<Go2Bridge>(m,d);
+  }
+  // Called inside the simulation mutex: compute fresh-state PD+FF, advance
+  // physics, then snapshot sensors. No asynchronous bridge loop touches mjData.
+  void BridgeStep() {
+    robot_bridge->applyCommand();
+    mj_step(m,d);
+    robot_bridge->run();
+  }
+
+  // Reload paths below release robot_bridge before deleting its model/data,
+  // then build a new cache after mj_forward initializes the replacement scene.
 
   // control noise variables
   mjtNum *ctrlnoise = nullptr;
@@ -306,6 +331,7 @@ namespace
     // cpu-sim syncronization point
     std::chrono::time_point<mj::Simulate::Clock> syncCPU;
     mjtNum syncSim = 0;
+    uint64_t command_reset_generation = 0;
 
     // ChannelFactory::Instance()->Init(0);
     // UnitreeDds ud(d);
@@ -321,17 +347,22 @@ namespace
 
         mjData *dnew = nullptr;
         if (mnew)
+        {
           dnew = mj_makeData(mnew);
+          if(dnew) resetSimulationPose(mnew,dnew);
+        }
         if (dnew)
         {
           sim.Load(mnew, dnew, sim.dropfilename);
 
+          robot_bridge.reset();
           mj_deleteData(d);
           mj_deleteModel(m);
 
           m = mnew;
           d = dnew;
           mj_forward(m, d);
+          InitializeRobotBridge();
 
           // allocate ctrlnoise
           free(ctrlnoise);
@@ -351,17 +382,22 @@ namespace
         mjModel *mnew = LoadModel(sim.filename, sim);
         mjData *dnew = nullptr;
         if (mnew)
+        {
           dnew = mj_makeData(mnew);
+          if(dnew) resetSimulationPose(mnew,dnew);
+        }
         if (dnew)
         {
           sim.Load(mnew, dnew, sim.filename);
 
+          robot_bridge.reset();
           mj_deleteData(d);
           mj_deleteModel(m);
 
           m = mnew;
           d = dnew;
           mj_forward(m, d);
+          InitializeRobotBridge();
 
           // allocate ctrlnoise
           free(ctrlnoise);
@@ -392,6 +428,14 @@ namespace
         // run only if model is present
         if (m)
         {
+          // A GUI reset/keyframe load explicitly starts a new simulation
+          // command episode. Clear the old cache once, retaining subscriptions.
+          // The generation is shared with the render thread under sim.mtx.
+          if(command_reset_generation!=sim.command_reset_generation)
+          {
+            robot_bridge->resetCommands();
+            command_reset_generation=sim.command_reset_generation;
+          }
           // running
           if (sim.run)
           {
@@ -438,7 +482,7 @@ namespace
               sim.speed_changed = false;
 
               // run single step, let next iteration deal with timing
-              mj_step(m, d);
+              BridgeStep();
               stepped = true;
             }
 
@@ -479,7 +523,7 @@ namespace
                 }
 
                 // call mj_step
-                mj_step(m, d);
+                BridgeStep();
                 stepped = true;
 
                 // break if reset
@@ -502,6 +546,10 @@ namespace
           {
             // run mj_forward, to update rendering and joint sliders
             mj_forward(m, d);
+            // Keep the bridge/subscriber and its one-way startup handoff alive.
+            // Publishing paused snapshots also keeps joystick input available;
+            // pause is not an implicit controller reset or reconnection.
+            robot_bridge->run();
             sim.speed_changed = true;
           }
         }
@@ -520,11 +568,15 @@ void PhysicsThread(mj::Simulate *sim, const char *filename)
     sim->LoadMessage(filename);
     m = LoadModel(filename, *sim);
     if (m)
+    {
       d = mj_makeData(m);
+      if(d) resetSimulationPose(m,d);
+    }
     if (d)
     {
       sim->Load(m, d, filename);
       mj_forward(m, d);
+      InitializeRobotBridge();
 
       // allocate ctrlnoise
       free(ctrlnoise);
@@ -541,46 +593,13 @@ void PhysicsThread(mj::Simulate *sim, const char *filename)
 
   // delete everything we allocated
   free(ctrlnoise);
+  robot_bridge.reset();
   mj_deleteData(d);
   mj_deleteModel(m);
 
   exit(0);
 }
 
-void *UnitreeSdk2BridgeThread(void *arg)
-{
-  // Wait for mujoco data
-  while (true)
-  {
-    if (d)
-    {
-      std::cout << "Mujoco data is prepared" << std::endl;
-      break;
-    }
-    usleep(500000);
-  }
-
-  unitree::robot::ChannelFactory::Instance()->Init(param::config.domain_id, param::config.interface);
-
-
-  int body_id = mj_name2id(m, mjOBJ_BODY, "torso_link");
-  if (body_id < 0) {
-    body_id = mj_name2id(m, mjOBJ_BODY, "base_link");
-  }
-  param::config.band_attached_link = 6 * body_id;
-  
-  std::unique_ptr<UnitreeSDK2BridgeBase> interface = nullptr;
-  if (m->nu > NUM_MOTOR_IDL_GO) {
-    interface = std::make_unique<G1Bridge>(m, d);
-  } else {
-    interface = std::make_unique<Go2Bridge>(m, d);
-  }
-  
-  while (true)
-  {
-    sleep(1);
-  }
-}
 //------------------------------------------ main --------------------------------------------------
 
 // machinery for replacing command line error by a macOS dialog box when running under Rosetta
@@ -647,7 +666,9 @@ int main(int argc, char **argv)
   sim->use_elastic_band_ = param::config.enable_elastic_band;
 
   // publish and subscribe to low-level msg (motor, imu, etc) of unitree_sdk2
-  std::thread unitree_thread(UnitreeSdk2BridgeThread, nullptr);
+  // Initialize DDS before starting the physics owner, eliminating the former
+  // background loop which polled raw global model/data pointers without a lock.
+  unitree::robot::ChannelFactory::Instance()->Init(param::config.domain_id,param::config.interface);
 
   // Create depth display thread (using OpenCV to display)
   if(param::config.enable_depth == 1)

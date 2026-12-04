@@ -8,6 +8,10 @@
 #include <unitree/dds_wrapper/robots/g1/g1.h>
 
 #include "param.h"
+#include "actuator_bridge.hpp"
+#include "go2_startup.hpp"
+#include "go2_state_snapshot.hpp"
+#include <type_traits>
 #include "physics_joystick.h"
 
 #define MOTOR_SENSOR_NUM 3
@@ -38,6 +42,13 @@ public:
         }
 
     }
+
+    // The physics thread owns derived bridges through this base pointer and
+    // destroys/recreates them around model lifetimes, so destruction is virtual.
+    virtual ~UnitreeSDK2BridgeBase() = default;
+    virtual void applyCommand() = 0;
+    virtual void resetCommands() = 0;
+    virtual void run() = 0;
 
     void printSceneInformation()
     {
@@ -107,32 +118,40 @@ using WirelessController_t = unitree::robot::go2::publisher::WirelessController;
 public:
     RobotBridge(mjModel *model, mjData *data) : UnitreeSDK2BridgeBase(model, data)
     {
+        resetCommands();
         lowcmd = std::make_shared<LowCmd_t>("rt/lowcmd", [this](const void *msg){
-            if(!mj_data_) return;
-            const typename LowCmd_t::MsgType msg_ = *(const typename LowCmd_t::MsgType*)msg;
-            for(int i(0); i<num_motor_; i++) {
-                auto & m = msg_.motor_cmd()[i];
-                mj_data_->ctrl[i] = m.tau() +
-                                    m.kp() * (m.q() - mj_data_->sensordata[i]) +
-                                    m.kd() * (m.dq() - mj_data_->sensordata[i + num_motor_]);
-            }
+            // Callback never reads/writes MuJoCo state.
+            actuator_.receive(*static_cast<const typename LowCmd_t::MsgType*>(msg));
         });
         lowstate = std::make_unique<LowState_t>();
         lowstate->joystick = joystick;
         highstate = std::make_unique<HighState_t>();
         wireless_controller = std::make_unique<WirelessController_t>();
         wireless_controller->joystick = joystick;
-        thread_ = std::make_shared<unitree::common::RecurrentThread>(
-            "unitree_bridge", UT_CPU_ID_NONE, 1000, std::bind(&RobotBridge::run, this));
+
     }
 
-    void run()
+    // Stop callbacks before destroying their packet cache (reverse member
+    // destruction order alone would destroy actuator_ before lowcmd).
+    ~RobotBridge() override { lowcmd.reset(); }
+
+    // Only the physics owner calls this; callbacks merely update actuator_'s
+    // mutex-protected cache. Reuse the same packet across physics substeps.
+    void applyCommand() override { actuator_.apply(mj_model_,mj_data_); }
+    void resetCommands() override { resetSimulationCommands(mj_model_,mj_data_,actuator_); }
+
+    // Called after mj_step on the physics thread, under the simulation mutex.
+    // Publisher queues copy messages; no publisher thread sees live mjData.
+    void run() override
     {
         if(!mj_data_) return;
         if(lowstate->joystick) { lowstate->joystick->update(); }
 
         // lowstate
+        // Do not wait for the publisher: fill a complete outgoing snapshot
+        // only when its buffer is available, then enqueue that copied message.
         if(lowstate->trylock()) {
+            lowstate->msg_.tick() = static_cast<uint32_t>(mj_data_->time * 1000);
             for(int i(0); i<num_motor_; i++) {
                 lowstate->msg_.motor_state()[i].q() = mj_data_->sensordata[i];
                 lowstate->msg_.motor_state()[i].dq() = mj_data_->sensordata[i + num_motor_];
@@ -161,6 +180,10 @@ public:
                 lowstate->msg_.imu_state().accelerometer()[1] = mj_data_->sensordata[dim_motor_sensor_ + 8];
                 lowstate->msg_.imu_state().accelerometer()[2] = mj_data_->sensordata[dim_motor_sensor_ + 9];
             }
+            // Specialize only the Go2 layout/contact proxy. Keep other robot
+            // message types on their existing generic sensor mapping.
+            if constexpr(std::is_same_v<typename LowCmd_t::MsgType,unitree_go::msg::dds_::LowCmd_>)
+                fillGo2LowState(mj_model_,mj_data_,lowstate->msg_);
             lowstate->unlockAndPublish();
         }
         // highstate
@@ -185,7 +208,9 @@ public:
     std::unique_ptr<LowState_t> lowstate;
     
 private:
-    unitree::common::RecurrentThreadPtr thread_;
+    // Cache lifetime must exceed subscription callbacks; the destructor above
+    // releases lowcmd first, before member destruction reaches this object.
+    ActuatorBridge<typename LowCmd_t::MsgType> actuator_;
 };
 
 
